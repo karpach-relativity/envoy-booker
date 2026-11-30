@@ -1,29 +1,63 @@
 # Envoy desk booker
 
-Every Wednesday and Thursday, this books the day that just opened in Envoy's rolling 6-week
-window, along with your desk. It uses Playwright to drive Microsoft Edge with a separate
-browser profile, and Windows Task Scheduler to start it. Claude isn't involved once it's set up.
+On your office days (Wednesday and Thursday by default), this books the day that just opened in
+Envoy's rolling 6-week window, along with your desk. It uses Playwright to drive Microsoft Edge
+with a separate browser profile, and Windows Task Scheduler to start it. Everything runs on your
+own PC under your own Envoy sign-in. It doesn't use an Envoy API key.
 
 What a run does, the same way you'd do it by hand:
 
 1. **Schedule** on the newly opened day (today + `daysAhead`). The day turns **Approved** and shows **Book desk**.
 2. **Book desk**. The *Choose a desk* dialog opens. The script checks that the dialog shows the
-   right date and picks `floor`.
-3. **Finds the desk on the map.** It looks for each desk in `desks`, in order, by hovering the
-   map markers and reading their tooltips (for example, `19B-072`). If the first desk is taken,
-   it tries the next one. Then it clicks the desk and clicks **Book desk**.
-4. **Checks the result.** It reloads the page and confirms the day reads `Desk 19B-072, Chicago - 19th Floor • All day`.
+   right date and picks your `floor`.
+3. **Finds the desk on the map.** It looks for your `desk` by hovering the map markers and reading
+   their tooltips (for example, `19B-072`). If that desk is taken, it tries your `backupDesk`.
+   Then it clicks the desk and clicks **Book desk**.
+4. **Checks the result.** It reloads the page and confirms the day reads, for example, `Desk 19B-072, Chicago - 19th Floor • All day`.
 
-## Settings (`config.json`)
+## Settings
+
+There are two settings files:
+
+- `config.json` is shared by the team and is in git.
+- `config.local.json` holds your own settings and is git-ignored. Its values override `config.json`.
+
+### Your settings (`config.local.json`)
+
+You don't need to create this file by hand. The first time you run `npm run login`, `npm run setup`
+or any booking command in a terminal, the script asks for your desk and saves your answers here.
+To change them later, run `npm run setup` again, or edit the file.
+
+```json
+{
+  "desk": "19B-072",
+  "backupDesk": "19B-070",
+  "floor": "Chicago - 19th Floor"
+}
+```
 
 | key | meaning |
 |---|---|
-| `desks` | Desks to try, in order: `["19B-072", "19B-070"]`. 19B-072 first; 19B-070 is the backup. |
-| `floor` | `"Chicago - 19th Floor"` |
+| `desk` | The desk to book, named the way Envoy shows it on the map. Required. |
+| `backupDesk` | The desk to try if `desk` is taken. Optional; leave it out if you don't want a backup. |
+| `floor` | The floor, exactly as Envoy's floor dropdown shows it. The setup prompt suggests the team default from `config.json`. |
+
+You can also override any shared setting just for yourself. For example, if your office days are
+Monday and Tuesday, add `"bookDays": ["Mon", "Tue"]`, then re-run `.\register-task.ps1`.
+
+If the scheduled task runs before you've set up a desk, it can't ask you. Instead it pops up a
+message telling you to run `npm run setup`, and exits with code 3.
+
+### Shared settings (`config.json`)
+
+| key | meaning |
+|---|---|
+| `floor` | Team default floor, used when your `config.local.json` doesn't set one: `"Chicago - 19th Floor"`. |
 | `daysAhead` | How far ahead the newly opened day is: `41` (the furthest bookable day is today + 41). |
 | `bookDays` | Only these weekdays are ever booked: `["Wed", "Thu"]`. |
 | `catchUpDays` | `6`: each run also books any `bookDays` day that opened in the last 6 days and still shows **Schedule** or **Book desk**. This covers runs missed while the laptop was off. |
 | `attempts`, `retryDelaySeconds` | How many times to retry, and how long to wait between tries, if the newly opened day isn't open yet. |
+| `headless`, `browserChannel`, `profileDir`, `timeoutMs` | Browser settings. The defaults are a hidden Edge window and the `./profile` folder. |
 
 ### Missed runs (laptop off)
 
@@ -51,7 +85,9 @@ later than that, or set `catchUpDays` to `0` (which turns catch-up off).
    ```powershell
    npm install
    ```
-2. **Sign in once.** Sign in with SSO/MFA in the Edge window that opens, wait for "Your schedule", then close the window:
+2. **Set your desk and sign in once.** This first asks for your desk, backup desk and floor (see
+   [Your settings](#your-settings-configlocaljson)). Then sign in with SSO/MFA in the Edge window
+   that opens, wait for "Your schedule", and close the window:
    ```powershell
    npm run login
    ```
@@ -62,7 +98,7 @@ later than that, or set `catchUpDays` to `0` (which turns catch-up off).
    ```
    The log shows the *furthest* day on the page. If that isn't today + 41, adjust `daysAhead`.
 4. **Desk test** (books nothing). Use a day that shows **Book desk**: scheduled, but no desk yet.
-   This opens the desk dialog, finds the first free desk from `desks`, outlines it in the
+   This opens the desk dialog, finds your desk (or your backup desk), outlines it in the
    screenshot, then clicks **Cancel**:
    ```powershell
    npm run test-desk -- --date 2026-12-11
@@ -81,8 +117,10 @@ later than that, or set `catchUpDays` to `0` (which turns catch-up off).
 - **If something goes wrong,** a Windows message box pops up and stays until you dismiss it:
   - your sign-in expired
   - the day still isn't open after the retries
-  - **none of your desks is free.** The day stays scheduled (Approved), so you only need to pick a desk by hand.
+  - **neither your desk nor your backup desk is free.** The day stays scheduled (Approved), so you only need to pick a desk by hand.
+  - no desk is set up yet
 - **Sign-in expired:** run `npm run login` again.
+- **Change your desk:** run `npm run setup`.
 - **Day already booked:** if the target day already has a desk, the run just logs it and stops.
 - **PC off or asleep:** the task wakes the PC if power settings allow it (check with
   `powercfg /waketimers`). Otherwise it runs soon after the PC is back on and you sign in, and
@@ -93,4 +131,5 @@ later than that, or set `catchUpDays` to `0` (which turns catch-up off).
 - **The desk test says the desk isn't on the map** but you can see it: the markers may be built
   differently from what the script expects. Run `npm run record`, hover and click the desk in
   the recorder, and look at the selector it generates. Update `findDesk` in `book.mjs` to match.
-- `profile/` holds your Envoy session cookies. Don't share or commit it.
+- `profile/` holds your Envoy session cookies. Don't share or commit it. Like `config.local.json`
+  and `logs/`, it's git-ignored.

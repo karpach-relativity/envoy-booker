@@ -5,6 +5,7 @@
   "type": "module",
   "description": "Books the newly opened Envoy day and desk with Playwright, driven by Windows Task Scheduler.",
   "scripts": {
+    "setup": "node setup.mjs",
     "login": "node login.mjs",
     "dry-run": "node book.mjs --dry-run --headed",
     "test-desk": "node book.mjs --test-desk --headed",

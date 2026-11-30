@@ -16,7 +16,7 @@ signed into by hand.
   dashboard.envoy.com in Claude's built-in browser, so don't open it there or work around the block.
   Ask the user to run the command with `--headed`, then read the logs and screenshots in `logs/`.
 - `profile/` holds the user's Envoy session cookies. Don't read it, copy it or commit it.
-  `logs/` and `node_modules/` are git-ignored too.
+  `config.local.json` (the user's own desk settings), `logs/` and `node_modules/` are git-ignored too.
 - npm installs come from the company Artifactory registry (set in `~/.npmrc`). An `E401` from
   `npm install` means the user's Artifactory token expired, not that the project is broken. The
   user renews the token themselves.
@@ -36,24 +36,32 @@ These commands are for the user to run (they need the signed-in profile):
 
 | Command | What it does |
 |---|---|
-| `npm run login` | Opens a headed Edge window on the profile so the user can sign in with SSO/MFA |
+| `npm run setup` | Asks for desk, backup desk and floor, and saves them to `config.local.json` |
+| `npm run login` | Runs setup first if no desk is set, then opens a headed Edge window on the profile so the user can sign in with SSO/MFA |
 | `npm run dry-run` | Finds the target days and outlines their buttons in red. Clicks nothing |
 | `node book.mjs --test-desk --date YYYY-MM-DD --headed` | On a day that is Approved but has no desk: opens the picker, finds the desk, then clicks Cancel |
 | `node book.mjs --date YYYY-MM-DD --headed` | Really books that one day |
 | `npm run record` | Playwright codegen against the profile, for finding selectors |
 | `.\register-task.ps1` (`-Remove`, `-At HH:mm`) | Registers or removes the scheduled task |
 
-Exit codes: `0` everything booked, `1` something wasn't booked, `2` sign-in expired.
+Exit codes: `0` everything booked, `1` something wasn't booked, `2` sign-in expired, `3` no desk set up.
 
 ## How it fits together
 
-- **`config.json`** drives everything:
-  - `desks` lists desks in priority order (the first free one wins).
-  - `floor` is the floor to pick in the desk dialog.
+- **Config has two layers.** `config.json` holds the team's shared settings and is in git.
+  `config.local.json` holds each person's own settings and is git-ignored. `loadConfig` in `lib.mjs`
+  merges them, with the local file winning, and builds `cfg.desks` from the local `desk` and
+  `backupDesk`. `setup()` prompts for desk, backup desk and floor when no desk is set (or always,
+  via `npm run setup`) and writes the local file. When stdin isn't a TTY, as in the scheduled
+  task, it throws `NotSetUp` instead; `book.mjs` then shows a pop-up and exits with code 3.
+  `--list-targets` skips setup. The keys:
+  - `desk` / `backupDesk` are the desks to try, in that order.
+  - `floor` is the floor to pick in the desk dialog. The shared value is the team default.
   - `bookDays` limits booking to Wed/Thu.
   - `daysAhead` is how far ahead the newly opened day is. It was measured as 41: on Mon Nov 30 2026 the furthest bookable day was Sun Jan 10.
   - `catchUpDays` controls catch-up for missed runs.
-- **`register-task.ps1`** works out the task's run days as `bookDays − daysAhead` (mod 7). With 41, it
+- **`register-task.ps1`** applies the same local override and refuses to register a task while no
+  desk is set. It works out the task's run days as `bookDays − daysAhead` (mod 7). With 41, it
   runs Thu/Fri at 00:05. The task uses WakeToRun and StartWhenAvailable and an Interactive logon, so
   it only runs while the user is signed in. **Re-register the task after changing `daysAhead` or `bookDays`.**
 - **`lib.mjs`** loads the config and resolves `profileDir`. It also handles logging: `log()` writes to

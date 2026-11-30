@@ -2,3 +2,5 @@ node_modules/
 # Browser profile holds your Envoy sign-in cookies - never commit or share it.
 profile/
 logs/
+# Each person's own desk settings (written by `npm run setup`).
+config.local.json

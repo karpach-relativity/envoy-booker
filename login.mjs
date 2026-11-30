@@ -1,9 +1,16 @@
 // Opens Envoy in a dedicated browser profile so you can sign in once (SSO/MFA by hand).
 // The booking script reuses this profile's session. Run again whenever the session expires.
 import { chromium } from 'playwright';
-import { loadConfig } from './lib.mjs';
+import { NotSetUp, setup } from './lib.mjs';
 
-const cfg = loadConfig();
+let cfg;
+try {
+  cfg = await setup(); // asks for your desk first if it isn't set up yet
+} catch (err) {
+  if (!(err instanceof NotSetUp)) throw err;
+  console.error(`\n${err.message}`);
+  process.exit(3);
+}
 const context = await chromium.launchPersistentContext(cfg.profileDir, {
   channel: cfg.browserChannel,
   headless: false,

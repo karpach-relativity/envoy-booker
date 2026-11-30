@@ -1,6 +1,6 @@
 # Registers a Windows Task Scheduler task that runs book.mjs on the days your office days open.
-# The run days are worked out from config.json: each of "bookDays" minus "daysAhead"
-# (Wed/Thu with daysAhead 42 -> runs Wed/Thu; with 41 -> runs Thu/Fri).
+# The run days are worked out from config.json + config.local.json: each of "bookDays" minus
+# "daysAhead" (Wed/Thu with daysAhead 41 -> runs Thu/Fri).
 # Re-run this script after you move the folder or change bookDays/daysAhead.
 #
 #   .\register-task.ps1                          # run days from config.json, at 00:05
@@ -21,8 +21,18 @@ if ($Remove) {
     return
 }
 
+# Shared settings, overridden by your own config.local.json (desk, and optionally bookDays etc.).
+$cfg = Get-Content (Join-Path $PSScriptRoot 'config.json') -Raw | ConvertFrom-Json
+$localPath = Join-Path $PSScriptRoot 'config.local.json'
+$local = if (Test-Path $localPath) { Get-Content $localPath -Raw | ConvertFrom-Json }
+if (-not $local -or -not $local.desk) {
+    throw 'No desk is set up yet, so the scheduled run would fail. Run "npm run setup" first.'
+}
+foreach ($p in $local.PSObject.Properties) {
+    $cfg | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value -Force
+}
+
 if (-not $Days) {
-    $cfg = Get-Content (Join-Path $PSScriptRoot 'config.json') -Raw | ConvertFrom-Json
     $abbr = 'Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'
     $Days = foreach ($d in $cfg.bookDays) {
         $i = [array]::IndexOf($abbr, $d)

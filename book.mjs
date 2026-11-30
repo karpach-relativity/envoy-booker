@@ -14,9 +14,12 @@
 //   node book.mjs --list-targets [--today 2027-01-14]  print which days a run would book, no browser
 //   --headed                                     show the browser window
 //
-// Exit codes: 0 all good, 1 something not booked, 2 sign-in needed (run `npm run login`).
+// Desk settings come from config.local.json (not in git); if they're missing, it asks for them.
+//
+// Exit codes: 0 all good, 1 something not booked, 2 sign-in needed (run `npm run login`),
+//             3 no desk set up (run `npm run setup`).
 import { spawn } from 'node:child_process';
-import { loadConfig, log, logFile, screenshot } from './lib.mjs';
+import { NotSetUp, loadConfig, log, logFile, screenshot, setup } from './lib.mjs';
 
 const argv = process.argv.slice(2);
 const flag = (name) => argv.includes(name);
@@ -44,7 +47,16 @@ const option = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : u
   }
 }
 
-const cfg = loadConfig();
+let cfg;
+try {
+  // --list-targets only needs the dates, so it never asks for a desk.
+  cfg = flag('--list-targets') ? loadConfig() : await setup();
+} catch (err) {
+  if (!(err instanceof NotSetUp)) throw err;
+  log(err.message);
+  notify(err.message);
+  process.exit(3);
+}
 const headed = flag('--headed');
 const dryRun = flag('--dry-run');
 const testDesk = flag('--test-desk');

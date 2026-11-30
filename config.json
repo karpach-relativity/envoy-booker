@@ -4,7 +4,6 @@
   "bookDays": ["Wed", "Thu"],
   "catchUpDays": 6,
   "floor": "Chicago - 19th Floor",
-  "desks": ["19B-072", "19B-070"],
   "browserChannel": "msedge",
   "headless": true,
   "profileDir": "./profile",
