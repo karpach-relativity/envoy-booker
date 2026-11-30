@@ -1,0 +1,4 @@
+node_modules/
+# Browser profile holds your Envoy sign-in cookies - never commit or share it.
+profile/
+logs/

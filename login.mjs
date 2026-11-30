@@ -1,0 +1,18 @@
+// Opens Envoy in a dedicated browser profile so you can sign in once (SSO/MFA by hand).
+// The booking script reuses this profile's session. Run again whenever the session expires.
+import { chromium } from 'playwright';
+import { loadConfig } from './lib.mjs';
+
+const cfg = loadConfig();
+const context = await chromium.launchPersistentContext(cfg.profileDir, {
+  channel: cfg.browserChannel,
+  headless: false,
+  viewport: null,
+});
+const page = context.pages()[0] ?? (await context.newPage());
+await page.goto(cfg.url);
+
+console.log('Sign in to Envoy in the browser window that just opened.');
+console.log('When you can see "Your schedule", close the browser window to finish.');
+await new Promise((resolve) => context.on('close', resolve));
+console.log('Saved. You can now run: npm run dry-run');

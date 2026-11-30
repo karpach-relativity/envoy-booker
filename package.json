@@ -1,0 +1,17 @@
+{
+  "name": "envoy-desk-booker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Books the newly opened Envoy day and desk with Playwright, driven by Windows Task Scheduler.",
+  "scripts": {
+    "login": "node login.mjs",
+    "dry-run": "node book.mjs --dry-run --headed",
+    "test-desk": "node book.mjs --test-desk --headed",
+    "book": "node book.mjs",
+    "record": "playwright codegen --channel msedge --user-data-dir ./profile https://dashboard.envoy.com/schedule"
+  },
+  "dependencies": {
+    "playwright": "^1.49.0"
+  }
+}
