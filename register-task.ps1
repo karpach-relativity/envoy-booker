@@ -47,8 +47,13 @@ $action = New-ScheduledTaskAction -Execute $node -Argument 'book.mjs' -WorkingDi
 $trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek $Days -At $At
 # WakeToRun: wake the PC from sleep (needs to be plugged in / allowed by power settings).
 # StartWhenAvailable: if the PC was off at that time, run as soon as it is back.
+# A run that hits a problem keeps a window open until you answer it, so it may run for days.
+# The time limit is just a backstop; StopExisting means the next run replaces an unanswered one
+# (and its catch-up covers the days the old one was waiting on).
 $settings = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable `
-    -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    -ExecutionTimeLimit (New-TimeSpan -Days 7) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+# The cmdlet's enum has no StopExisting, but Task Scheduler does (value 3); set it directly.
+$settings.CimInstanceProperties.Item('MultipleInstances').Value = 3
 # Runs as you, only while you are signed in to Windows (locked is fine); no password stored.
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive
 

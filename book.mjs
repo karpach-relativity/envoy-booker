@@ -16,10 +16,12 @@
 //
 // Desk settings come from config.local.json (not in git); if they're missing, it asks for them.
 //
-// Exit codes: 0 all good, 1 something not booked, 2 sign-in needed (run `npm run login`),
+// Problems are shown in an always-on-top window that waits for you. If the Envoy sign-in has
+// expired, that window offers to open Edge so you can sign in, then books the same days again.
+//
+// Exit codes: 0 all good, 1 something not booked, 2 sign-in needed and you chose "Not now",
 //             3 no desk set up (run `npm run setup`).
-import { spawn } from 'node:child_process';
-import { NotSetUp, loadConfig, log, logFile, screenshot, setup } from './lib.mjs';
+import { NotSetUp, askUser, loadConfig, log, logFile, screenshot, setup, signIn } from './lib.mjs';
 
 const argv = process.argv.slice(2);
 const flag = (name) => argv.includes(name);
@@ -54,7 +56,7 @@ try {
 } catch (err) {
   if (!(err instanceof NotSetUp)) throw err;
   log(err.message);
-  notify(err.message);
+  await askUser(err.message);
   process.exit(3);
 }
 const headed = flag('--headed');
@@ -103,16 +105,6 @@ function pickTargets(today = new Date()) {
 
 class SignInNeeded extends Error {}
 
-function notify(text) {
-  // Pops a Windows message box for the signed-in user; it waits there until morning.
-  try {
-    spawn('msg', [process.env.USERNAME ?? '*', `Envoy desk booker: ${text}`], {
-      stdio: 'ignore',
-      detached: true,
-    }).unref();
-  } catch {}
-}
-
 async function openSchedule(page) {
   await page.goto(cfg.url, { waitUntil: 'domcontentloaded' });
   try {
@@ -128,18 +120,26 @@ async function openSchedule(page) {
  *   "Book desk" - scheduled (Approved), no desk yet
  *   "View desk" - desk booked; rowText reads e.g. "Desk 19B-072, Chicago - 19th Floor • All day"
  */
-async function readDays(page) {
+async function readDays(page, t) {
   const actions = /^(Schedule|Book desk|View desk)$/;
   const buttons = page.getByRole('button', { name: actions }).or(page.getByRole('link', { name: actions }));
   await buttons.first().waitFor({ timeout: cfg.timeoutMs }).catch(() => {});
 
-  // The list may lazy-load further weeks: keep scrolling the last row into view until it stops growing.
+  // The list lazy-loads further weeks (30 rows at first, then 42), sometimes slower than a second.
+  // Keep scrolling the last row into view until the target day shows up, or until the count has
+  // stayed the same for 4 checks in a row.
+  const label = t ? `\\b${t.dow}\\s+${t.day}\\b` : null;
+  const hasLabel = () =>
+    page.evaluate((re) => new RegExp(re).test(document.body.innerText), label).catch(() => false);
   let prev = -1;
-  for (let i = 0; i < 20; i++) {
+  let still = 0;
+  for (let i = 0; i < 30 && still < 4; i++) {
     const count = await buttons.count();
-    if (count === 0 || count === prev) break;
+    if (count === 0) break;
+    if (label && (await hasLabel())) break;
+    still = count === prev ? still + 1 : 0;
     prev = count;
-    await buttons.last().scrollIntoViewIfNeeded();
+    await buttons.last().scrollIntoViewIfNeeded().catch(() => {});
     await page.waitForTimeout(1000);
   }
 
@@ -397,54 +397,79 @@ if (!targets.length) {
   process.exit(0);
 }
 
-const context = await chromium.launchPersistentContext(cfg.profileDir, {
-  channel: cfg.browserChannel,
-  headless: headed ? false : cfg.headless,
-  viewport: { width: 1600, height: 1000 },
-});
-const page = context.pages()[0] ?? (await context.newPage());
-
-const problems = [];
-let exitCode = 0;
-try {
-  for (const t of targets) {
-    let result;
-    try {
-      // Only the newly opened day is retried (it may open a few minutes late);
-      // catch-up days are already open, so one look is enough.
-      const attempts = t.primary && !dryRun && !testDesk ? cfg.attempts : 1;
-      for (let n = 1; n <= attempts; n++) {
-        if (attempts > 1) log(`[${t.label}] attempt ${n}/${attempts}`);
-        result = await processDay(page, t);
-        if (result !== 'notOpen') break;
-        if (n < attempts) await page.waitForTimeout(cfg.retryDelaySeconds * 1000);
+/** One pass over all targets. Stops early, with signInNeeded set, if Envoy shows its login page. */
+async function runTargets() {
+  const context = await chromium.launchPersistentContext(cfg.profileDir, {
+    channel: cfg.browserChannel,
+    headless: headed ? false : cfg.headless,
+    viewport: { width: 1600, height: 1000 },
+  });
+  const page = context.pages()[0] ?? (await context.newPage());
+  const problems = [];
+  let signInNeeded = false;
+  try {
+    for (const t of targets) {
+      let result;
+      try {
+        // Only the newly opened day is retried (it may open a few minutes late);
+        // catch-up days are already open, so one look is enough.
+        const attempts = t.primary && !dryRun && !testDesk ? cfg.attempts : 1;
+        for (let n = 1; n <= attempts; n++) {
+          if (attempts > 1) log(`[${t.label}] attempt ${n}/${attempts}`);
+          result = await processDay(page, t);
+          if (result !== 'notOpen') break;
+          if (n < attempts) await page.waitForTimeout(cfg.retryDelaySeconds * 1000);
+        }
+      } catch (err) {
+        if (err instanceof SignInNeeded) {
+          await screenshot(page, 'sign-in');
+          log(err.message);
+          signInNeeded = true;
+          break;
+        }
+        await screenshot(page, `error-${t.dow}-${t.day}`);
+        log(`[${t.label}] ERROR: ${err.stack ?? err}`);
+        problems.push(`${t.label}: ${err.message}`);
+        continue;
       }
-    } catch (err) {
-      if (err instanceof SignInNeeded) throw err;
-      await screenshot(page, `error-${t.dow}-${t.day}`);
-      log(`[${t.label}] ERROR: ${err.stack ?? err}`);
-      problems.push(`${t.label}: ${err.message}`);
-      continue;
+      if (result === 'noDesk') {
+        log(`[${t.label}] scheduled, but none of ${cfg.desks.join(', ')} could be booked.`);
+        problems.push(`${t.label} is scheduled, but desk ${cfg.desks.join('/')} was not available. Pick a desk by hand.`);
+      } else if (result === 'notOpen' && t.primary) {
+        await screenshot(page, 'not-found');
+        problems.push(`${t.label} did not open (or could not be found).`);
+      }
     }
-    if (result === 'noDesk') {
-      log(`[${t.label}] scheduled, but none of ${cfg.desks.join(', ')} could be booked.`);
-      problems.push(`${t.label} is scheduled, but desk ${cfg.desks.join('/')} was not available - pick a desk by hand`);
-    } else if (result === 'notOpen' && t.primary) {
-      await screenshot(page, 'not-found');
-      problems.push(`${t.label} did not open (or could not be found)`);
-    }
+  } finally {
+    await context.close();
   }
-} catch (err) {
-  await screenshot(page, 'sign-in');
-  exitCode = 2;
-  log(`${err.message}. Run "npm run login" to sign in again.`);
-  notify(`Envoy sign-in expired, nothing booked (${targets.map((t) => t.label).join(', ')}). Run "npm run login".`);
-} finally {
-  await context.close();
+  return { problems, signInNeeded };
 }
 
-if (exitCode === 0 && problems.length) {
+const SIGN_IN = 'Sign in and book';
+let run = await runTargets();
+// The window waits for you (across sleep too) and re-runs the same days once you've signed in.
+while (run.signInNeeded) {
+  const choice = await askUser(
+    `Your Envoy sign-in has expired, so nothing was booked:\n${targets.map((t) => `  - ${t.label}`).join('\n')}\n\n` +
+      `"${SIGN_IN}" opens Envoy in Edge. Sign in there; the window closes by itself once ` +
+      `your schedule shows, and booking runs again.`,
+    [SIGN_IN, 'Not now'],
+  );
+  if (choice !== SIGN_IN) {
+    log('Sign-in skipped. Run "npm run login", then start the task again.');
+    break;
+  }
+  log('Opening Edge to sign in again.');
+  log((await signIn(cfg)) ? 'Signed in. Running the booking again.' : 'Sign-in window closed. Trying the booking again anyway.');
+  run = await runTargets();
+}
+
+let exitCode = 0;
+if (run.signInNeeded) {
+  exitCode = 2;
+} else if (run.problems.length) {
   exitCode = 1;
-  notify(`${problems.join('; ')}. Log: ${logFile}`);
+  await askUser(`Not everything was booked:\n\n${run.problems.map((p) => `- ${p}`).join('\n')}\n\nLog: ${logFile}`);
 }
 process.exit(exitCode);

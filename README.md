@@ -45,8 +45,8 @@ To change them later, run `npm run setup` again, or edit the file.
 You can also override any shared setting just for yourself. For example, if your office days are
 Monday and Tuesday, add `"bookDays": ["Mon", "Tue"]`, then re-run `.\register-task.ps1`.
 
-If the scheduled task runs before you've set up a desk, it can't ask you. Instead it pops up a
-message telling you to run `npm run setup`, and exits with code 3.
+If the scheduled task runs before you've set up a desk, it can't ask you. Instead it opens a
+window telling you to run `npm run setup`, and exits with code 3.
 
 ### Shared settings (`config.json`)
 
@@ -87,7 +87,7 @@ later than that, or set `catchUpDays` to `0` (which turns catch-up off).
    ```
 2. **Set your desk and sign in once.** This first asks for your desk, backup desk and floor (see
    [Your settings](#your-settings-configlocaljson)). Then sign in with SSO/MFA in the Edge window
-   that opens, wait for "Your schedule", and close the window:
+   that opens. The window closes by itself once "Your schedule" shows:
    ```powershell
    npm run login
    ```
@@ -110,21 +110,33 @@ later than that, or set `catchUpDays` to `0` (which turns catch-up off).
    The script works out the run days from `bookDays` minus `daysAhead`: with 41 it runs
    Thursday and Friday (with 42 it would run Wednesday and Thursday). Re-run it if you change
    either setting. Change the time with `-At 06:30`. Remove the task with `-Remove`.
+   Also re-run it after updating this project, so the task picks up its latest settings.
 
 ## Day to day
 
 - **Logs and screenshots:** each run writes them to `logs/`.
-- **If something goes wrong,** a Windows message box pops up and stays until you dismiss it:
-  - your sign-in expired
+- **If something goes wrong,** an "Envoy desk booker" window opens on top of your other windows.
+  It stays open until you answer it, also while the laptop sleeps or is locked, so it's there
+  when you come back. It tells you when:
+  - your sign-in expired (see below)
   - the day still isn't open after the retries
   - **neither your desk nor your backup desk is free.** The day stays scheduled (Approved), so you only need to pick a desk by hand.
   - no desk is set up yet
-- **Sign-in expired:** run `npm run login` again.
+- **Sign-in expired:** the window lists the days that weren't booked. Click **Sign in and book**:
+  Edge opens on Envoy, you sign in, the Edge window closes by itself once your schedule shows,
+  and the same days are booked again. If the sign-in still doesn't stick, the window comes back.
+  **Not now** ends the run (Task Scheduler shows result 2). Later, run `npm run login` and start
+  the task again with `Start-ScheduledTask -TaskName 'Envoy desk booker'`.
+- **Unanswered window:** the next scheduled run closes it and takes over. Its catch-up covers
+  the days the old run was waiting on.
 - **Change your desk:** run `npm run setup`.
 - **Day already booked:** if the target day already has a desk, the run just logs it and stops.
-- **PC off or asleep:** the task wakes the PC if power settings allow it (check with
-  `powercfg /waketimers`). Otherwise it runs soon after the PC is back on and you sign in, and
-  catch-up books the days it missed. See [Missed runs](#missed-runs-laptop-off).
+- **PC off or asleep:** the task wakes the PC if power settings allow it. On many laptops
+  "Allow wake timers" is on only while plugged in, and some can't wake from hibernate at all.
+  Otherwise it runs soon after the PC is back on and you sign in, and catch-up books the days
+  it missed. See [Missed runs](#missed-runs-laptop-off). That later run books the new day hours
+  after it opened, so your desk may be gone. Leaving the laptop plugged in and awake on run
+  nights is the reliable option.
 
 ## Troubleshooting
 

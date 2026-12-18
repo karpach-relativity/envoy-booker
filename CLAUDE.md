@@ -37,14 +37,14 @@ These commands are for the user to run (they need the signed-in profile):
 | Command | What it does |
 |---|---|
 | `npm run setup` | Asks for desk, backup desk and floor, and saves them to `config.local.json` |
-| `npm run login` | Runs setup first if no desk is set, then opens a headed Edge window on the profile so the user can sign in with SSO/MFA |
+| `npm run login` | Runs setup first if no desk is set, then opens a headed Edge window on the profile so the user can sign in with SSO/MFA. The window closes itself once "Your schedule" shows |
 | `npm run dry-run` | Finds the target days and outlines their buttons in red. Clicks nothing |
 | `node book.mjs --test-desk --date YYYY-MM-DD --headed` | On a day that is Approved but has no desk: opens the picker, finds the desk, then clicks Cancel |
 | `node book.mjs --date YYYY-MM-DD --headed` | Really books that one day |
 | `npm run record` | Playwright codegen against the profile, for finding selectors |
 | `.\register-task.ps1` (`-Remove`, `-At HH:mm`) | Registers or removes the scheduled task |
 
-Exit codes: `0` everything booked, `1` something wasn't booked, `2` sign-in expired, `3` no desk set up.
+Exit codes: `0` everything booked, `1` something wasn't booked, `2` sign-in expired and the user chose "Not now", `3` no desk set up.
 
 ## How it fits together
 
@@ -53,7 +53,7 @@ Exit codes: `0` everything booked, `1` something wasn't booked, `2` sign-in expi
   merges them, with the local file winning, and builds `cfg.desks` from the local `desk` and
   `backupDesk`. `setup()` prompts for desk, backup desk and floor when no desk is set (or always,
   via `npm run setup`) and writes the local file. When stdin isn't a TTY, as in the scheduled
-  task, it throws `NotSetUp` instead; `book.mjs` then shows a pop-up and exits with code 3.
+  task, it throws `NotSetUp` instead; `book.mjs` then shows a dialog and exits with code 3.
   `--list-targets` skips setup. The keys:
   - `desk` / `backupDesk` are the desks to try, in that order.
   - `floor` is the floor to pick in the desk dialog. The shared value is the team default.
@@ -63,10 +63,17 @@ Exit codes: `0` everything booked, `1` something wasn't booked, `2` sign-in expi
 - **`register-task.ps1`** applies the same local override and refuses to register a task while no
   desk is set. It works out the task's run days as `bookDays − daysAhead` (mod 7). With 41, it
   runs Thu/Fri at 00:05. The task uses WakeToRun and StartWhenAvailable and an Interactive logon, so
-  it only runs while the user is signed in. **Re-register the task after changing `daysAhead` or `bookDays`.**
+  it only runs while the user is signed in. Its time limit is 7 days with `MultipleInstances
+  StopExisting`, because a run can sit on an unanswered dialog; the next run replaces it.
+  **Re-register the task after changing `daysAhead`, `bookDays` or the task settings.**
+  The user's laptop can only hibernate (Device Guard disables S3), and they keep wake timers
+  off on battery on purpose (laptop in a backpack). Don't turn them back on.
 - **`lib.mjs`** loads the config and resolves `profileDir`. It also handles logging: `log()` writes to
   both the console and a timestamped file in `logs/`, and `screenshot(page, name)` saves a
-  full-page screenshot next to it.
+  full-page screenshot next to it. `askUser(text, buttons)` shows an always-on-top WinForms window
+  through Windows PowerShell and resolves to the clicked label (text goes in through env vars).
+  `signIn(cfg)` opens a headed Edge on the profile and closes it once "Your schedule" shows;
+  `login.mjs` and `book.mjs` both use it.
 - **`book.mjs`** does the booking:
   1. `pickTargets` chooses the days to book. The first is today + `daysAhead`, if that day is a
      book day. Then come catch-up days: book days in the previous `catchUpDays` days.
@@ -86,8 +93,10 @@ Exit codes: `0` everything booked, `1` something wasn't booked, `2` sign-in expi
      - It clicks the desk and waits for the dialog's **Book desk** button to become enabled.
   4. It reloads the page and checks that the row reads `Desk <name>, ... • All day`.
 - Only the newly opened day is retried (`attempts` × `retryDelaySeconds`), because it may open a few
-  minutes late. Catch-up days get one try. All problems are collected into a single Windows
-  `msg` pop-up for the signed-in user.
+  minutes late. Catch-up days get one try. All problems are collected into a single `askUser`
+  window. On `SignInNeeded`, `runTargets` stops and the window offers **Sign in and book**:
+  `signIn`, then the same targets again, looping until it works or the user picks **Not now**
+  (exit 2).
 
 ## What has been verified
 
