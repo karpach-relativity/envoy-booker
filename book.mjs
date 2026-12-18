@@ -9,7 +9,7 @@
 //   node book.mjs                                real run
 //   node book.mjs --dry-run                      list the target days and their state, click nothing
 //   node book.mjs --test-desk --date 2026-12-10  on a day that is already Approved: open the desk
-//                                                picker, find the desk, outline it, then Cancel
+//                                                picker, find and select the desk, then Cancel
 //   node book.mjs --date 2026-12-10              book just this day
 //   node book.mjs --list-targets [--today 2027-01-14]  print which days a run would book, no browser
 //   --headed                                     show the browser window
@@ -105,13 +105,48 @@ function pickTargets(today = new Date()) {
 
 class SignInNeeded extends Error {}
 
+/**
+ * Opens the schedule. When it doesn't show within timeoutMs, it looks at where the browser is:
+ *   - Envoy's own /login page (email box): the session is gone; nothing to wait for.
+ *   - the sign-in provider (Okta): it may finish by itself, or once you approve the Okta push on
+ *     your phone, so it waits up to signInWaitSeconds.
+ *   - elsewhere on Envoy (its home page after the sign-in round trip, often still loading):
+ *     goes to the schedule again and keeps waiting.
+ */
 async function openSchedule(page) {
+  const schedule = page.getByText('Your schedule', { exact: true }).first();
+  const shows = (ms) => schedule.waitFor({ timeout: ms }).then(() => true, () => false);
+  const home = new URL(cfg.url);
+  const where = () => {
+    try {
+      const u = new URL(page.url());
+      return u.hostname !== home.hostname ? 'provider' : u.pathname.startsWith('/login') ? 'login' : u.pathname;
+    } catch {
+      return 'unknown';
+    }
+  };
+
   await page.goto(cfg.url, { waitUntil: 'domcontentloaded' });
-  try {
-    await page.getByText('Your schedule', { exact: true }).first().waitFor({ timeout: cfg.timeoutMs });
-  } catch {
-    throw new SignInNeeded(`Not signed in (landed on ${page.url()})`);
+  if (await shows(cfg.timeoutMs)) return;
+
+  const deadline = Date.now() + (cfg.signInWaitSeconds ?? 120) * 1000;
+  let waitingLogged = false;
+  while (Date.now() < deadline) {
+    const at = where();
+    if (at === 'login') break;
+    if (at === 'provider' && !waitingLogged) {
+      log(`Waiting up to ${cfg.signInWaitSeconds ?? 120}s for sign-in at ${new URL(page.url()).hostname}. Approve the Okta push if you get one.`);
+      waitingLogged = true;
+    } else if (at !== 'provider' && at !== home.pathname) {
+      log(`Envoy opened ${at} instead of the schedule; going to the schedule again.`);
+      await page.goto(cfg.url, { waitUntil: 'domcontentloaded' }).catch(() => {});
+    }
+    if (await shows(10_000)) {
+      if (waitingLogged) log('Signed in.');
+      return;
+    }
   }
+  throw new SignInNeeded(`Not signed in (landed on ${page.url().split('?')[0]})`);
 }
 
 /**
@@ -164,31 +199,86 @@ const findDay = (days, kind, t) =>
 const outline = (locator) =>
   locator.evaluate((el) => (el.style.outline = '4px solid red')).catch(() => {});
 
-/** Finds a desk marker on the floor map by its name (shown as a tooltip on hover). */
-async function findDesk(page, dialog, name) {
-  const q = name.replace(/"/g, '\\"');
-  const labelled = dialog.locator(
-    `[aria-label*="${q}" i], [title*="${q}" i], [alt*="${q}" i], [data-tooltip*="${q}" i], [data-name*="${q}" i]`,
-  );
-  if (await labelled.count()) return labelled.first();
+// The floor map is Leaflet. Verified from the dialog's HTML (Dec 18 2026):
+//   - each desk is a div.leaflet-marker-icon (classes like "desk-icon icon-for-5636226"); once its
+//     tooltip has been opened, aria-describedby="leaflet-tooltip-530" points at it (not before);
+//   - that tooltip only holds the name (<span data-test-desk-marker-tooltip>19B-072</span>) while
+//     the marker is hovered;
+//   - the selected desk's class changes from "desk-icon" to "selected-group-desk-icon".
+// Markers overlap when zoomed out (19B-074 covers 19B-072), so nothing here goes by screen position.
+const MARKERS = '.leaflet-marker-icon';
+const SELECTED = '.leaflet-marker-icon[class*="selected"]';
 
-  // Otherwise hover every marker and see whose tooltip shows the desk name.
-  let markers = await dialog
-    .locator('.leaflet-marker-icon, .leaflet-interactive, [class*="marker" i], [class*="pin" i]')
-    .all();
-  if (markers.length === 0) markers = await dialog.locator('img, svg').all();
-  const tooltip = page.getByText(name, { exact: true }).first();
-
-  for (const marker of markers) {
-    await marker.dispatchEvent('mouseover').catch(() => {});
-    await marker.dispatchEvent('mouseenter').catch(() => {});
-    await marker.hover({ force: true, timeout: 1000 }).catch(() => {});
-    await page.waitForTimeout(150);
-    if (await tooltip.isVisible().catch(() => false)) return marker;
-    await marker.dispatchEvent('mouseout').catch(() => {});
-    await marker.dispatchEvent('mouseleave').catch(() => {});
+/** The desk name in this marker's own tooltip (hover is sent to the element, not to a position). */
+async function markerName(page, marker) {
+  await marker.dispatchEvent('mouseover').catch(() => {});
+  await marker.dispatchEvent('mouseenter').catch(() => {});
+  let text = '';
+  for (let i = 0; i < 5 && !text; i++) {
+    await page.waitForTimeout(100);
+    text = await marker
+      .evaluate((el) => document.getElementById(el.getAttribute('aria-describedby') || '')?.innerText?.trim() || '')
+      .catch(() => '');
   }
+  await marker.dispatchEvent('mouseout').catch(() => {});
+  await marker.dispatchEvent('mouseleave').catch(() => {});
+  return text;
+}
+
+/** Finds a desk marker on the floor map by the name in its tooltip. */
+async function findDesk(page, dialog, name) {
+  // Wait for the markers to be drawn (after a floor switch they come a moment later) and for
+  // their number to settle. Don't filter on aria-describedby: Leaflet only sets it once a
+  // marker's tooltip has been opened, so on a fresh map no marker has it yet.
+  const all = dialog.locator(MARKERS);
+  await all.first().waitFor({ timeout: cfg.timeoutMs }).catch(() => {});
+  for (let prev = -1, i = 0; i < 10; i++) {
+    const n = await all.count();
+    if (n === prev) break;
+    prev = n;
+    await page.waitForTimeout(500);
+  }
+  const markers = await all.all();
+  let named = 0;
+  for (const marker of markers) {
+    const text = await markerName(page, marker);
+    if (text) named++;
+    if (text === name) return marker;
+  }
+  log(`Read ${named} of ${markers.length} desk names on the map.`);
   return null;
+}
+
+/** True when a click at the element's centre would land on the element itself, not on a marker drawn over it. */
+const isTopmost = (locator) =>
+  locator
+    .evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return !!hit && (hit === el || el.contains(hit));
+    })
+    .catch(() => false);
+
+/** Clicks the marker element itself. Never clicks by position, which can hit an overlapping desk. */
+async function clickMarker(marker) {
+  if ((await isTopmost(marker)) && (await marker.click({ timeout: 3000 }).then(() => true, () => false))) return;
+  for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+    await marker.dispatchEvent(type).catch(() => {});
+  }
+}
+
+/**
+ * Which desks the map shows as selected, as seen from the marker we clicked (tagged
+ * data-booker-target): { ours: whether it is selected, others: names of any other selected desks }.
+ */
+async function selectedDesks(page, dialog) {
+  let ours = false;
+  const others = [];
+  for (const marker of await dialog.locator(SELECTED).all()) {
+    if ((await marker.getAttribute('data-booker-target')) !== null) ours = true;
+    else others.push((await markerName(page, marker)) || 'a desk whose name could not be read');
+  }
+  return { ours, others };
 }
 
 async function waitEnabled(locator, ms = 5000) {
@@ -276,6 +366,7 @@ async function bookDesk(page, bookDeskButton, t) {
   }
   await page.waitForTimeout(1500); // let the map and its markers render
 
+  const wrongSelections = [];
   for (const name of cfg.desks) {
     const desk = await findDesk(page, dialog, name);
     if (!desk) {
@@ -283,22 +374,37 @@ async function bookDesk(page, bookDeskButton, t) {
       continue;
     }
     await outline(desk);
+    // Tag the marker we mean, so the selection check can tell it apart from its neighbours.
+    await dialog.evaluate((root) => root.querySelectorAll('[data-booker-target]').forEach((el) => el.removeAttribute('data-booker-target')));
+    await desk.evaluate((el) => el.setAttribute('data-booker-target', '')).catch(() => {});
 
-    if (testDesk) {
-      await screenshot(page, 'test-desk');
-      log(`TEST: found desk ${name} (outlined in the screenshot). Cancelling without booking.`);
-      await cancel();
-      return name;
-    }
-
-    await desk.click({ timeout: 3000 }).catch(() =>
-      desk.click({ force: true, timeout: 3000 }).catch(() => desk.dispatchEvent('click')),
-    );
+    await clickMarker(desk);
     const confirm = dialog.getByRole('button', { name: 'Book desk', exact: true });
     if (!(await waitEnabled(confirm))) {
       log(`Desk ${name}: clicked it, but "Book desk" stayed disabled (probably taken).`);
       continue;
     }
+
+    // Book only if the map shows exactly this marker as selected.
+    const { ours, others } = await selectedDesks(page, dialog);
+    if (others.length || (!ours && testDesk)) {
+      await screenshot(page, 'wrong-desk');
+      const what = others.length ? others.join(', ') : 'no desk';
+      log(`Desk ${name}: the map shows ${what} as selected${ours ? ` as well as ${name}` : ''}. Not booking it.`);
+      wrongSelections.push(`${name} (map showed ${what} selected)`);
+      continue;
+    }
+    log(ours
+      ? `Desk ${name}: confirmed it is the selected desk.`
+      : `Desk ${name}: the map shows no desk as selected (has Envoy changed?); will check the booking afterwards.`);
+
+    if (testDesk) {
+      await screenshot(page, 'test-desk');
+      log(`TEST: selected desk ${name} (outlined in the screenshot). Cancelling without booking.`);
+      await cancel();
+      return name;
+    }
+
     await screenshot(page, 'desk-selected');
     log(`Booking desk ${name}`);
     await confirm.click();
@@ -308,20 +414,33 @@ async function bookDesk(page, bookDeskButton, t) {
 
   await screenshot(page, 'no-desk');
   await cancel();
+  if (wrongSelections.length) {
+    throw new Error(`Envoy selected a different desk than the one clicked: ${wrongSelections.join('; ')}. ` +
+      `Nothing was booked. ${t.label} is scheduled, so pick a desk by hand`);
+  }
   return null;
 }
 
-/** @returns {Promise<'notOpen' | 'done' | 'noDesk'>} */
+/** "Desk 19B-074, Chicago - 19th Floor • All day" -> "19B-074" */
+const deskOf = (rowText) => rowText.match(/\bDesk\s+([^,\n]+)/)?.[1]?.trim() ?? null;
+
+/** @returns {Promise<'notOpen' | 'done' | 'noDesk' | 'otherDesk'>} */
 async function processDay(page, t) {
   await openSchedule(page);
-  const days = await readDays(page);
+  const days = await readDays(page, t);
   const last = days.at(-1);
   log(`[${t.label}] rows found: ${days.length}; furthest: ${last ? `${last.dow} ${last.day} (${last.kind})` : 'none'}`);
 
   const alreadyBooked = findDay(days, 'View desk', t);
   if (alreadyBooked) {
+    const has = deskOf(alreadyBooked.rowText);
     log(`[${t.label}] already has a desk: ${alreadyBooked.rowText.split('\n').find((l) => l.startsWith('Desk')) ?? '(see screenshot)'}`);
     if (testDesk) log('--test-desk needs a day that is Approved but has no desk yet (shows "Book desk").');
+    if (has && !cfg.desks.includes(has)) {
+      log(`[${t.label}] desk ${has} is not one of yours (${cfg.desks.join(', ')}). Leaving it as is.`);
+      t.otherDesk = has;
+      return 'otherDesk';
+    }
     return 'done';
   }
 
@@ -345,7 +464,7 @@ async function processDay(page, t) {
     await open.btn.click();
     for (let i = 0; i < 20 && !row; i++) {
       await page.waitForTimeout(500);
-      row = findDay(await readDays(page), 'Book desk', t);
+      row = findDay(await readDays(page, t), 'Book desk', t);
     }
     if (!row) throw new Error(`Clicked Schedule for ${t.label}, but no "Book desk" button appeared`);
     log(`[${t.label}] scheduled (Approved).`);
@@ -362,11 +481,20 @@ async function processDay(page, t) {
   if (testDesk) return 'done';
 
   // Verify: after a reload the day should read "Desk <name>, ... • All day" with "View desk".
-  await openSchedule(page);
-  const booked = findDay(await readDays(page), 'View desk', t);
-  if (!booked || !booked.rowText.includes(`Desk ${desk}`)) {
+  // The list sometimes loads slowly, so look up to 3 times before calling it a failure.
+  let booked;
+  for (let i = 0; i < 3 && !booked; i++) {
+    if (i) await page.waitForTimeout(3000);
+    await openSchedule(page);
+    booked = findDay(await readDays(page, t), 'View desk', t);
+  }
+  const got = booked ? deskOf(booked.rowText) : null;
+  if (got !== desk) {
     await screenshot(page, 'verify-failed');
-    throw new Error(`Clicked Book desk for ${desk}, but ${t.label} does not show "Desk ${desk}"`);
+    if (got) {
+      throw new Error(`Booked desk ${got} instead of ${desk}. Release ${got} in Envoy and book ${desk} by hand`);
+    }
+    throw new Error(`Clicked Book desk for ${desk}, but ${t.label} does not show a desk. Check it in Envoy`);
   }
   await screenshot(page, `booked-${t.dow}-${t.day}`);
   log(`[${t.label}] BOOKED desk ${desk}`);
@@ -435,6 +563,8 @@ async function runTargets() {
       if (result === 'noDesk') {
         log(`[${t.label}] scheduled, but none of ${cfg.desks.join(', ')} could be booked.`);
         problems.push(`${t.label} is scheduled, but desk ${cfg.desks.join('/')} was not available. Pick a desk by hand.`);
+      } else if (result === 'otherDesk') {
+        problems.push(`${t.label} has desk ${t.otherDesk}, not ${cfg.desks.join('/')}. Left as is; change it by hand if you want.`);
       } else if (result === 'notOpen' && t.primary) {
         await screenshot(page, 'not-found');
         problems.push(`${t.label} did not open (or could not be found).`);

@@ -12,8 +12,13 @@ What a run does, the same way you'd do it by hand:
    right date and picks your `floor`.
 3. **Finds the desk on the map.** It looks for your `desk` by hovering the map markers and reading
    their tooltips (for example, `19B-072`). If that desk is taken, it tries your `backupDesk`.
-   Then it clicks the desk and clicks **Book desk**.
-4. **Checks the result.** It reloads the page and confirms the day reads, for example, `Desk 19B-072, Chicago - 19th Floor • All day`.
+   Then it clicks the desk. Before clicking **Book desk**, it checks that the map isn't showing a
+   different desk as selected, since desks sit close together on the map. If one is showing, it
+   doesn't book that desk.
+4. **Checks the result.** It reloads the page and confirms the day reads, for example,
+   `Desk 19B-072, Chicago - 19th Floor • All day`. If a different desk got booked, you get a
+   message saying which one, so you can release it. Days that are already booked with a desk
+   that isn't yours are reported too, and left alone.
 
 ## Settings
 
@@ -58,6 +63,7 @@ window telling you to run `npm run setup`, and exits with code 3.
 | `catchUpDays` | `6`: each run also books any `bookDays` day that opened in the last 6 days and still shows **Schedule** or **Book desk**. This covers runs missed while the laptop was off. |
 | `attempts`, `retryDelaySeconds` | How many times to retry, and how long to wait between tries, if the newly opened day isn't open yet. |
 | `headless`, `browserChannel`, `profileDir`, `timeoutMs` | Browser settings. The defaults are a hidden Edge window and the `./profile` folder. |
+| `signInWaitSeconds` | `120`: when Envoy sends the browser to Okta, how long to wait for the sign-in to finish, for example while you approve the Okta push on your phone. Envoy's own login page (the email box) isn't waited on. |
 
 ### Missed runs (laptop off)
 
@@ -98,8 +104,8 @@ later than that, or set `catchUpDays` to `0` (which turns catch-up off).
    ```
    The log shows the *furthest* day on the page. If that isn't today + 41, adjust `daysAhead`.
 4. **Desk test** (books nothing). Use a day that shows **Book desk**: scheduled, but no desk yet.
-   This opens the desk dialog, finds your desk (or your backup desk), outlines it in the
-   screenshot, then clicks **Cancel**:
+   This opens the desk dialog, finds your desk (or your backup desk), selects it on the map and
+   outlines it in the screenshot, then clicks **Cancel**. Selecting a desk doesn't book it:
    ```powershell
    npm run test-desk -- --date 2026-12-11
    ```
@@ -122,6 +128,10 @@ later than that, or set `catchUpDays` to `0` (which turns catch-up off).
   - the day still isn't open after the retries
   - **neither your desk nor your backup desk is free.** The day stays scheduled (Approved), so you only need to pick a desk by hand.
   - no desk is set up yet
+- **Okta push on your phone:** when the Envoy session has expired but your Okta session is
+  still usable, Okta sends a push. Approve it within 2 minutes and the run carries on by itself.
+- **Run by hand in a terminal:** questions are asked right in the terminal (Enter picks the
+  first answer) instead of in a window.
 - **Sign-in expired:** the window lists the days that weren't booked. Click **Sign in and book**:
   Edge opens on Envoy, you sign in, the Edge window closes by itself once your schedule shows,
   and the same days are booked again. If the sign-in still doesn't stick, the window comes back.

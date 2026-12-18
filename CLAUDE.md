@@ -39,7 +39,7 @@ These commands are for the user to run (they need the signed-in profile):
 | `npm run setup` | Asks for desk, backup desk and floor, and saves them to `config.local.json` |
 | `npm run login` | Runs setup first if no desk is set, then opens a headed Edge window on the profile so the user can sign in with SSO/MFA. The window closes itself once "Your schedule" shows |
 | `npm run dry-run` | Finds the target days and outlines their buttons in red. Clicks nothing |
-| `node book.mjs --test-desk --date YYYY-MM-DD --headed` | On a day that is Approved but has no desk: opens the picker, finds the desk, then clicks Cancel |
+| `node book.mjs --test-desk --date YYYY-MM-DD --headed` | On a day that is Approved but has no desk: opens the picker, finds and selects the desk, runs the selection check, then clicks Cancel |
 | `node book.mjs --date YYYY-MM-DD --headed` | Really books that one day |
 | `npm run record` | Playwright codegen against the profile, for finding selectors |
 | `.\register-task.ps1` (`-Remove`, `-At HH:mm`) | Registers or removes the scheduled task |
@@ -72,8 +72,18 @@ Exit codes: `0` everything booked, `1` something wasn't booked, `2` sign-in expi
   both the console and a timestamped file in `logs/`, and `screenshot(page, name)` saves a
   full-page screenshot next to it. `askUser(text, buttons)` shows an always-on-top WinForms window
   through Windows PowerShell and resolves to the clicked label (text goes in through env vars).
+  When stdin is a TTY (run by hand) it asks in the terminal instead. A user once sat on a run
+  that was quietly waiting for a window they hadn't noticed.
   `signIn(cfg)` opens a headed Edge on the profile and closes it once "Your schedule" shows;
   `login.mjs` and `book.mjs` both use it.
+- **`openSchedule`** decides whether the user is signed in. If "Your schedule" doesn't show
+  within `timeoutMs`, it checks the URL:
+  - `/login` on Envoy (the email box) means the session has expired.
+  - Another host (Okta, `kcura.okta.com`, which sends a push to the user's phone) means it waits
+    up to `signInWaitSeconds`.
+  - Any other Envoy path (after the SSO round trip Envoy lands on `/`, still showing a spinner)
+    means it goes back to the schedule and keeps waiting.
+  Throwing `SignInNeeded` on the first timeout gave false "not signed in" results.
 - **`book.mjs`** does the booking:
   1. `pickTargets` chooses the days to book. The first is today + `daysAhead`, if that day is a
      book day. Then come catch-up days: book days in the previous `catchUpDays` days.
@@ -89,9 +99,31 @@ Exit codes: `0` everything booked, `1` something wasn't booked, `2` sign-in expi
   3. `bookDesk` takes over in the "Choose a desk" dialog:
      - It checks that the dialog text includes the target date (`Dec 24, 2026` format).
      - `chooseFloor` switches the floor, which defaults to another floor such as 20th. Envoy only lists floors that have free desks.
-     - `findDesk` finds the desk on the map. It first tries attribute selectors, then falls back to hovering each marker until a tooltip with the desk name appears.
-     - It clicks the desk and waits for the dialog's **Book desk** button to become enabled.
-  4. It reloads the page and checks that the row reads `Desk <name>, ... • All day`.
+     - The map is Leaflet. This was checked against the dialog's HTML on Dec 18 2026, before and
+       after selecting a desk:
+       - Each desk is a `div.leaflet-marker-icon`. Its `aria-describedby` points at its own
+         `leaflet-tooltip-N`, but Leaflet only sets that attribute once the tooltip has been
+         opened, so don't select markers by it. Filtering on it once found "0 of 0" desks.
+       - The tooltip holds `<span data-test-desk-marker-tooltip>19B-072</span>` only while the
+         marker is hovered.
+       - When a desk is selected, its class changes from `desk-icon` to `selected-group-desk-icon`.
+     - `findDesk` sends a hover to each marker element and reads that marker's own tooltip
+       (`markerName`), so it never goes by screen position.
+     - Markers overlap on the zoomed-out map: 19B-074 covers 19B-072 (`isTopmost` is false for
+       072). A click by position lands on the neighbour, which is how Jan 27 got booked as 19B-074.
+       `clickMarker` clicks normally only when the marker is on top. Otherwise it dispatches the
+       events on the element itself, and that does select 072. Never add a `force: true` click back.
+     - Before clicking, it tags the marker `data-booker-target`. After **Book desk** becomes
+       enabled, `selectedDesks` lists the `[class*="selected"]` markers. It books only if the tagged
+       marker is selected and no other one is. If another desk is selected, it doesn't book and
+       moves on to the backup. If none is (Envoy changed its markup), it books, and the check after
+       booking is what catches a wrong desk.
+  4. It reloads the page and checks that the row reads `Desk <name>, ... • All day`. A different
+     desk there is reported as "Booked X instead of Y". A day already booked with a desk that isn't
+     one of yours is reported too (`otherDesk`) and left alone.
+  - `readDays(page, t)` keeps scrolling until the target day's row appears or the count stops
+    changing for 4 seconds. The list loads 30 rows first, then 42, and the 1-second check it used
+    to do missed the later ones. That made the verify step fail on desks that had in fact been booked.
 - Only the newly opened day is retried (`attempts` × `retryDelaySeconds`), because it may open a few
   minutes late. Catch-up days get one try. All problems are collected into a single `askUser`
   window. On `SignInNeeded`, `runTargets` stops and the window offers **Sign in and book**:
@@ -100,8 +132,13 @@ Exit codes: `0` everything booked, `1` something wasn't booked, `2` sign-in expi
 
 ## What has been verified
 
-Real runs have confirmed these steps: signing in with the saved profile, reading the day rows,
-clicking Schedule, and the switch to Approved. The selectors in `floorControl` and `findDesk`, and
-the final confirm/verify step, were written from screenshots and haven't been confirmed yet. When
-one of these steps fails, look at the latest `floor-picker`, `no-desk` or `test-desk`
-screenshot in `logs/` before changing the selectors.
+Real runs have confirmed these steps:
+- signing in with the saved profile, reading the day rows, clicking Schedule and the switch to Approved
+- the floor switch (from 20th to 19th)
+- booking the desk and the verify step after it
+
+On Dec 18 2026 a `--test-desk` run captured the map's HTML. It showed the Leaflet marker,
+tooltip and selected-class markup described above, and that the dispatched click selects a covered
+marker. The new `findDesk`, `markerName` and `selectedDesks` were checked against that saved HTML
+but haven't had a live run yet. When one of these steps fails, look at the latest `floor-picker`,
+`no-desk`, `wrong-desk` or `test-desk` screenshot in `logs/` before changing the selectors.

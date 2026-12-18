@@ -8,6 +8,7 @@
   "headless": true,
   "profileDir": "./profile",
   "timeoutMs": 30000,
+  "signInWaitSeconds": 120,
   "attempts": 5,
   "retryDelaySeconds": 60
 }

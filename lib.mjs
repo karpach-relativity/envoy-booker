@@ -135,7 +135,33 @@ $form.Add_Shown({ $form.Activate() })
  * the button clicked, or null if the window was closed without one (or couldn't be shown).
  * timeoutSeconds closes it unanswered; it exists for testing the window.
  */
-export function askUser(text, buttons = ['OK'], { timeoutSeconds = 0 } = {}) {
+export async function askUser(text, buttons = ['OK'], { timeoutSeconds = 0 } = {}) {
+  // Run by hand in a terminal: ask right there, where you're already looking.
+  if (process.stdin.isTTY && !timeoutSeconds) return askInTerminal(text, buttons);
+  log(`Waiting for an answer in the "Envoy desk booker" window (${buttons.join(' / ')}).`);
+  return showDialog(text, buttons, timeoutSeconds);
+}
+
+async function askInTerminal(text, buttons) {
+  console.log(`\n${text}\n`);
+  if (buttons.length === 1) {
+    return buttons[0];
+  }
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    for (;;) {
+      buttons.forEach((b, i) => console.log(`  ${i + 1}. ${b}${i === 0 ? '  (Enter)' : ''}`));
+      const answer = (await rl.question('> ')).trim();
+      if (!answer) return buttons[0];
+      const picked = buttons[Number(answer) - 1] ?? buttons.find((b) => b.toLowerCase().startsWith(answer.toLowerCase()));
+      if (picked) return picked;
+    }
+  } finally {
+    rl.close();
+  }
+}
+
+function showDialog(text, buttons, timeoutSeconds) {
   const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const encoded = Buffer.from(DIALOG_PS, 'utf16le').toString('base64');
   return new Promise((resolve) => {
